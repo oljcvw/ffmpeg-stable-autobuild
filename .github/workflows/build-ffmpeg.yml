@@ -124,8 +124,6 @@ jobs:
       run: |
         # FFmpeg-Builds images live under the ffmpeg-builds org; GITHUB_* cannot be set via env:
         export GITHUB_REPOSITORY=ffmpeg-builds/ffmpeg-builds
-        # Build the exact release tag (e.g. n9.1), not the moving release/x.y branch head
-        export GIT_BRANCH_OVERRIDE="n$VERSION"
 
         # Fallback addin if a new FFmpeg minor release ships before FFmpeg-Builds adds addins/<branch>.sh
         [[ -f addins/$BRANCH.sh ]] || echo "GIT_BRANCH=release/$BRANCH" > "addins/$BRANCH.sh"

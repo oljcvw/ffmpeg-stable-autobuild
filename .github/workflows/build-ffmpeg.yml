@@ -1,0 +1,192 @@
+name: Build FFmpeg (win64, non-free)
+
+on:
+  schedule:
+    - cron: '41 14 * * 0' # Sundays 14:41 UTC
+  watch:
+    types: [started]
+  issues:
+    types: [opened]
+  workflow_dispatch:
+    inputs:
+      force_build:
+        description: Build even if a release for this FFmpeg + FFmpeg-Builds commit already exists
+        type: boolean
+        default: true
+      no_release:
+        description: Skip creating a GitHub Release (still uploads 7-day workflow artifact)
+        type: boolean
+        default: false
+
+concurrency:
+  group: ${{ github.workflow }}
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    if: github.actor != 'github-actions[bot]'
+    runs-on: ubuntu-latest
+
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      branch: ${{ steps.v.outputs.branch }}
+      tag: ${{ steps.v.outputs.tag }}
+      file: ${{ steps.v.outputs.file }}
+      build: ${{ steps.v.outputs.build }}
+
+    steps:
+    - uses: actions/checkout@v7
+
+    - name: Determine latest stable FFmpeg release and pinned FFmpeg-Builds commit
+      id: v
+      env:
+        GH_TOKEN: ${{ github.token }}
+        FORCE_BUILD: ${{ inputs.force_build }}
+      run: |
+        raw_tag=$(git ls-remote --tags --refs https://github.com/FFmpeg/FFmpeg.git 'n*' |
+          awk -F/ '{print $NF}' | grep -E '^n[0-9]+\.[0-9]+(\.[0-9]+)?$' | sort -V | tail -n1)
+        version=${raw_tag#n}
+        [[ -n $version ]]
+
+        helper=$(git rev-parse HEAD:helpers)
+        tag="$version-nonfree-${helper::7}"
+
+        build=true
+        if [[ $FORCE_BUILD != true ]] && gh release view "$tag" >/dev/null 2>&1; then
+          build=false
+        fi
+
+        {
+          echo "version=$version"
+          echo "branch=$(cut -d. -f1,2 <<< "$version")"
+          echo "tag=$tag"
+          echo "file=ffmpeg-$tag-win64.zip"
+          echo "build=$build"
+        } >> "$GITHUB_OUTPUT"
+
+  notify:
+    needs: check
+    if: needs.check.outputs.build == 'true' && !inputs.no_release
+    runs-on: ubuntu-latest
+
+    permissions:
+      issues: write
+
+    steps:
+    - name: Alert once per new FFmpeg version
+      env:
+        GH_TOKEN: ${{ github.token }}
+        GH_REPO: ${{ github.repository }}
+        VERSION: ${{ needs.check.outputs.version }}
+        NOTIFY_EMAIL: ${{ secrets.NOTIFY_EMAIL }}
+        SMTP_APP_PASSWORD: ${{ secrets.SMTP_APP_PASSWORD }}
+      run: |
+        title="New FFmpeg $VERSION"
+        titles=$(gh issue list --state all --limit 200 --json title -q '.[].title')
+        if grep -qxF "$title" <<< "$titles"; then
+          exit 0
+        fi
+
+        body="Detected FFmpeg $VERSION. Build started: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+        gh issue create --title "$title" --body "$body" --assignee "$GITHUB_REPOSITORY_OWNER"
+
+        if [[ -n $NOTIFY_EMAIL && -n $SMTP_APP_PASSWORD ]]; then
+          printf 'From: %s\nTo: %s\nSubject: %s\n\n%s\n' "$NOTIFY_EMAIL" "$NOTIFY_EMAIL" "$title" "$body" |
+            curl -sS --crlf --ssl-reqd smtps://smtp.gmail.com:465 \
+              --user "$NOTIFY_EMAIL:$SMTP_APP_PASSWORD" \
+              --mail-from "$NOTIFY_EMAIL" \
+              --mail-rcpt "$NOTIFY_EMAIL" \
+              --upload-file -
+        fi
+
+  build:
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    runs-on: ubuntu-latest
+
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        submodules: true
+        persist-credentials: false
+
+    - name: Free disk space
+      run: ./helpers/util/free_disk_space.sh
+
+    - name: Build FFmpeg win64 non-free (static)
+      working-directory: helpers
+      env:
+        VERSION: ${{ needs.check.outputs.version }}
+        BRANCH: ${{ needs.check.outputs.branch }}
+        FILE: ${{ needs.check.outputs.file }}
+      run: |
+        # FFmpeg-Builds images live under the ffmpeg-builds org; GITHUB_* cannot be set via env:
+        export GITHUB_REPOSITORY=ffmpeg-builds/ffmpeg-builds
+        # Build the exact release tag (e.g. n9.1), not the moving release/x.y branch head
+        export GIT_BRANCH_OVERRIDE="n$VERSION"
+
+        # Fallback addin if a new FFmpeg minor release ships before FFmpeg-Builds adds addins/<branch>.sh
+        [[ -f addins/$BRANCH.sh ]] || echo "GIT_BRANCH=release/$BRANCH" > "addins/$BRANCH.sh"
+
+        # Fail in seconds if an upstream update drops a required module
+        ./generate.sh win64 nonfree "$BRANCH"
+        for lib in nonfree schannel libxml2 zlib libsrt libmp3lame libvorbis libfdk-aac; do
+          if ! grep -qE "FF_CONFIGURE=.*--enable-$lib([ \"]|$)" Dockerfile; then
+            echo "::error::FFmpeg-Builds recipes no longer set --enable-$lib"
+            exit 1
+          fi
+        done
+
+        # Log unpinned prebuilt toolchain image digests for auditability
+        for img in base base-win64; do
+          docker buildx imagetools inspect "ghcr.io/$GITHUB_REPOSITORY/$img:latest" | head -n 3
+        done
+
+        QUICKBUILD=1 ./makeimage.sh win64 nonfree "$BRANCH"
+        ./build.sh win64 nonfree "$BRANCH"
+
+        shopt -s nullglob
+        zips=(artifacts/*.zip)
+        if [[ ${#zips[@]} -ne 1 ]]; then
+          echo "::error::Expected 1 zip in helpers/artifacts, found ${#zips[@]}"
+          ls -la artifacts
+          exit 1
+        fi
+
+        mv "${zips[0]}" "$GITHUB_WORKSPACE/$FILE"
+
+    - name: Upload win64 archive artifact
+      uses: actions/upload-artifact@v7
+      with:
+        path: ${{ needs.check.outputs.file }}
+        archive: false
+        if-no-files-found: error
+        retention-days: 7
+
+  # Separate job so third-party build code never holds a write token
+  release:
+    needs: [check, build]
+    if: needs.check.outputs.build == 'true' && !inputs.no_release
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: write
+
+    steps:
+    - uses: actions/download-artifact@v8
+      with:
+        name: ${{ needs.check.outputs.file }}
+
+    - name: Publish GitHub Release
+      env:
+        GH_TOKEN: ${{ github.token }}
+        GH_REPO: ${{ github.repository }}
+        TAG: ${{ needs.check.outputs.tag }}
+        FILE: ${{ needs.check.outputs.file }}
+      run: |
+        gh release create "$TAG" "$FILE" \
+          --title "FFmpeg $TAG" \
+          --notes "Non-free static win64 build (do not redistribute). Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" ||
+        gh release upload "$TAG" "$FILE" --clobber

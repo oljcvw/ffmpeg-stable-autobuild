@@ -128,6 +128,10 @@ jobs:
         # Fallback addin if a new FFmpeg minor release ships before FFmpeg-Builds adds addins/<branch>.sh
         [[ -f addins/$BRANCH.sh ]] || echo "GIT_BRANCH=release/$BRANCH" > "addins/$BRANCH.sh"
 
+        # Fix intermittent zvbi race (both font rules build xbmfont-tmp): build both fonts serially first
+        sed -i -E 's/^([[:space:]]*)make -C src -j"?\$\(nproc\)"?$/\1make -C src -j1 ccfont2.xbm wstfont2.xbm\n&/' scripts.d/50-zvbi.sh
+        grep -q 'j1 ccfont2.xbm' scripts.d/50-zvbi.sh || echo "::warning::zvbi patch did not match (upstream may have fixed it)"
+
         # Fail in seconds if an upstream update drops a required module
         ./generate.sh win64 nonfree "$BRANCH"
         for lib in nonfree schannel libxml2 zlib libsrt libmp3lame libvorbis libfdk-aac; do
@@ -142,7 +146,9 @@ jobs:
           docker buildx imagetools inspect "ghcr.io/$GITHUB_REPOSITORY/$img:latest" | head -n 3
         done
 
-        QUICKBUILD=1 ./makeimage.sh win64 nonfree "$BRANCH"
+        # Retry once on transient stage failure; ffbuilder stays alive on error so completed stages remain cached
+        image() { QUICKBUILD=1 ./makeimage.sh win64 nonfree "$BRANCH"; }
+        image || { echo "::warning::image build failed once, retrying"; image; }
         ./build.sh win64 nonfree "$BRANCH"
 
         shopt -s nullglob
